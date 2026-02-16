@@ -1,0 +1,52 @@
+scene_name: "my_apartment"
+
+input:
+  sparse_dir: "data/my_apartment/sparse"
+  sparse_format: "binary"
+  frames_dir: "data/my_apartment/frames"
+  depth_dir: "data/my_apartment/depth"
+  normals_dir: "data/my_apartment/normals"
+  segmentations_dir: "data/my_apartment/segmentations"
+
+output_dir: "output/my_apartment"
+
+geometry:
+  grid_resolution: 0.05
+  floor_ceiling_method: "histogram"
+  wall_ransac_threshold: 0.05
+  wall_ransac_min_inliers: 20
+  wall_ransac_max_segments: 25
+  transition_angle_threshold: 45
+  use_normal_filtering: true
+  use_ceiling_projection: true
+  use_freespace_carving: false
+
+wall_completion:
+  enabled: true
+  collinearity_angle_threshold: 10
+  collinearity_distance_threshold: 0.2
+  max_gap_width: 4.0
+  min_gap_width: 0.15
+
+vlm:
+  provider: "openai"                  # "openai" or "anthropic"
+  model: "gpt-4o"                     # "gpt-4o", "claude-sonnet-4-20250514", etc.
+  strategy: "two_stage"               # "single", "two_stage", or "iterative"
+  max_iterations: 3                   # for iterative strategy
+  num_sample_frames: 8                # how many video frames to show the VLM
+  temperature: 0.0                    # deterministic output
+  api_key_env: "OPENAI_API_KEY"       # env variable name (OPENAI_API_KEY or ANTHROPIC_API_KEY)
+
+refinement:
+  manhattan_regularize: true
+  manhattan_angle_threshold: 10
+  align_to_wall_segments: true
+  max_wall_shift: 0.3
+  enforce_shared_walls: true
+  shared_wall_merge_threshold: 0.3
+  scale_correction: true
+
+mesh:
+  format: "obj"
+  export_per_room: true
+  export_combined: true

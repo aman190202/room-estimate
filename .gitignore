@@ -1,0 +1,6 @@
+.venv
+__pycahce__/
+scene
+output
+*__pycahce__
+/__pycahce__
