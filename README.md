@@ -1,0 +1,517 @@
+# Multi-Room Floor Plan Estimator
+
+End-to-end pipeline: **Video** → **3D Reconstruction** (MapAnything) → **Segmentation** (SAM3, optional) → **VLM Reasoning** (GPT-4o / Claude) → **Floor Plan JSON + 3D Mesh**.
+
+## Quick Start
+
+```bash
+# 1. Install dependencies
+uv venv --python=3.11
+source .venv/bin/activate
+pip install -r requirements.txt
+
+# MapAnything (3D reconstruction):
+uv pip install https://github.com/facebookresearch/map-anything.git
+uv pip install git+https://github.com/cvg/LightGlue.git open3d pycolmap==3.10.0
+
+# SAM3 (optional, for segmentation):
+uv pip install https://github.com/facebookresearch/sam3.git
+uv pip install "setuptools<81"
+
+# 2. Set your API key
+export OPENAI_API_KEY="sk-..."        # for GPT-4o (default)
+# or: export ANTHROPIC_API_KEY="sk-ant-..."  # for Claude
+
+# 3. Run end-to-end from a video
+python run.py --video scene/openai.mp4
+
+# 4. View results
+#    - output/apartment/floorplan.json   (editable floor plan)
+#    - output/apartment/topdown_cues.png (visual check)
+#    - output/apartment/floorplan.obj    (open in Blender/MeshLab)
+```
+
+### More Examples
+
+```bash
+# Use Claude instead of GPT-4o:
+python run.py --video scene/openai.mp4 --vlm anthropic
+
+# Also run SAM3 door/window segmentation for more accurate results:
+python run.py --video scene/openai.mp4 --seg
+
+# Custom segmentation prompts:
+python run.py --video scene/openai.mp4 --seg --seg-prompts "Doors" "Windows" "Walls"
+
+# Single-shot VLM (faster, less accurate):
+python run.py --video scene/openai.mp4 --strategy single
+
+# Skip reconstruction if you already have COLMAP data:
+python run.py --sparse output/apartment/reconstruction/sparse \
+              --frames output/apartment/frames
+
+# Test pipeline without VLM (uses example floor plan):
+python run.py --video scene/openai.mp4 --no-vlm
+```
+
+## Pipeline Overview
+
+```
+                    ┌───────────┐
+                    │   Video   │  (scene/openai.mp4)
+                    └─────┬─────┘
+                          │ ffmpeg (2 fps)
+                    ┌─────▼─────┐
+                    │  Frames   │
+                    └──┬────┬───┘
+                       │    │
+          ┌────────────▼┐  ┌▼─────────────┐
+          │ MapAnything  │  │ SAM3 (opt.)  │
+          │ → COLMAP     │  │ → Door/Win   │
+          │   sparse     │  │   masks      │
+          └──────┬───────┘  └──────┬───────┘
+                 │                 │
+          ┌──────▼─────────────────▼──────┐
+          │  GeometricCueExtractor        │
+          │  (occupancy grid, trajectory, │
+          │   wall segments, transitions) │
+          └──────────────┬────────────────┘
+                         │
+          ┌──────────────▼────────────────┐
+          │  VLM (GPT-4o / Claude)        │
+          │  cues image + video frames    │
+          │  + seg overlays → JSON        │
+          └──────────────┬────────────────┘
+                         │
+          ┌──────────────▼────────────────┐
+          │  FloorPlanRefiner             │
+          │  (Manhattan, wall alignment,  │
+          │   scale correction)           │
+          └──────────────┬────────────────┘
+                         │
+          ┌──────────────▼────────────────┐
+          │  FloorPlanMeshCompiler        │
+          │  → floorplan.json             │
+          │  → floorplan.obj + rooms/     │
+          └───────────────────────────────┘
+```
+
+## Project Structure
+
+```
+# Repo root (e.g. room-estimate/)
+│
+├── # ─── Entry Points ────────────────────────────────────────────
+├── run.py                             # End-to-end: video → floor plan (start here)
+├── demo_colmap.py                     # MapAnything → COLMAP export (standalone or imported)
+├── video_seg.py                       # SAM3 video segmentation (standalone or imported)
+│
+├── # ─── Core Modules ─────────────────────────────────────────────
+├── floorplan_dsl.py                   # DSL: Room, Door, Window, FloorPlan dataclasses
+│                                      #       + FloorPlanMeshCompiler (DSL → mesh)
+├── pipeline.py                        # COLMAP → cues → VLM → mesh pipeline
+│                                      #       COLMAP I/O, GeometricCueExtractor,
+│                                      #       VLMFloorPlanEstimator, FloorPlanRefiner
+├── vlm_integration.py                 # VLM API wrappers (Claude + GPT-4o)
+│                                      #       + Two-stage and iterative strategies
+│
+├── # ─── Utilities & Config ──────────────────────────────────────
+├── test_floorplan.py                  # Self-contained test with example apartment
+├── config.yaml                        # Reference config (thresholds, model names)
+├── requirements.txt                   # Python dependencies
+│
+├── # ─── Input ───────────────────────────────────────────────────
+├── scene/
+│   └── openai.mp4                     # Example walkthrough video
+│
+├── # ─── Output (generated by run.py) ────────────────────────────
+└── output/apartment/
+    ├── frames/                        # Extracted video frames
+    ├── reconstruction/                # MapAnything output
+    │   ├── images/                    #   Processed images
+    │   └── sparse/                    #   cameras.bin, images.bin, points3D.bin
+    ├── seg/                           # SAM3 masks (if --seg)
+    │   ├── doors/
+    │   └── windows/
+    ├── seg_overlays/                  # Frame + mask overlay images for VLM
+    ├── topdown_cues.png               # Occupancy + trajectory + walls image
+    ├── floorplan.json                 # Floor plan DSL (editable)
+    ├── floorplan.obj                  # Combined 3D mesh
+    └── rooms/                         # Per-room OBJ meshes
+```
+
+## Input Specifications
+
+### COLMAP Sparse Reconstruction
+
+The pipeline expects standard COLMAP output. If you're using a feedforward model
+(VGGT, DUSt3R, MASt3R, etc.) that doesn't output COLMAP format directly, you
+need to convert. Here's what each file must contain:
+
+**`cameras.bin` / `cameras.txt`**
+```
+# cameras.txt format:
+# CAMERA_ID, MODEL, WIDTH, HEIGHT, PARAMS[]
+1 PINHOLE 1920 1080 960.0 960.0 960.0 540.0
+```
+- Supported models: PINHOLE, SIMPLE_PINHOLE, SIMPLE_RADIAL, RADIAL, OPENCV
+- If your feedforward model gives you a single intrinsic matrix K, use PINHOLE
+  with params = [fx, fy, cx, cy]
+
+**`images.bin` / `images.txt`**
+```
+# images.txt format (pairs of lines):
+# IMAGE_ID, QW, QX, QY, QZ, TX, TY, TZ, CAMERA_ID, NAME
+# POINTS2D[] as (X, Y, POINT3D_ID)   ← can be empty
+1 0.998 0.01 0.02 0.03 1.0 1.5 0.2 1 frame_00000.jpg
+                                                            ← empty line for 2D points
+2 0.997 0.02 0.01 0.04 1.1 1.5 0.3 1 frame_00001.jpg
+
+```
+- Quaternion convention: (w, x, y, z), Hamilton convention
+- Translation: world-to-camera (NOT camera center)
+- Camera center in world = -R^T @ t
+- Frame names must match filenames in frames/ directory
+- **Critical**: frames must be sortable by name in temporal order
+
+**`points3D.bin` / `points3D.txt`**
+```
+# points3D.txt format:
+# POINT3D_ID, X, Y, Z, R, G, B, ERROR, TRACK[] as (IMAGE_ID, POINT2D_IDX)
+1 2.34 1.50 0.82 128 130 125 0.5 1 0 2 15
+```
+- Y axis = up (gravity direction) — the pipeline assumes this
+- If your model uses a different convention (Z-up), rotate before feeding in
+- RGB values 0-255
+- Track information is optional (pipeline ignores it)
+
+### Depth Maps
+
+```python
+# Per-frame depth, shape (H, W), float32, units = meters
+# Stored as numpy arrays
+depth = np.load("data/scene/depth/frame_00000.npy")  
+assert depth.shape == (1080, 1920)  # must match camera resolution
+assert depth.dtype == np.float32
+# depth[y, x] = distance from camera center to surface along ray
+# Invalid pixels: depth <= 0 or depth == np.inf
+```
+
+### Normal Maps
+
+**Note:** Normal maps are **not currently used** by the pipeline. `GeometricCueExtractor` accepts a `normal_maps_dir` argument and config has `normals_dir` / `use_normal_filtering`, but no code loads `.npy` normal files or filters by surface normal. The format below is specified for future use (e.g. structural-point filtering, ceiling-only projection).
+
+```python
+# Per-frame normals, shape (H, W, 3), float32, in CAMERA coordinate frame
+# Each normal is a unit vector pointing TOWARD the camera (outward from surface)
+normals = np.load("data/scene/normals/frame_00000.npy")
+assert normals.shape == (1080, 1920, 3)
+# normals[y, x] = [nx, ny, nz] where ||n|| ≈ 1
+# Camera frame: x=right, y=down, z=forward (OpenCV convention)
+# To convert to world frame: n_world = R^T @ n_cam  (per image rotation)
+```
+
+### SAM3 Segmentations (Optional)
+
+```python
+# Binary masks per frame per class, shape (H, W), uint8, values {0, 255}
+mask = cv2.imread("data/scene/segmentations/frame_00000_wall.png", 
+                   cv2.IMREAD_GRAYSCALE)
+assert mask.shape == (1080, 1920)
+# 255 = belongs to class, 0 = does not
+```
+
+Supported class names (filename suffix):
+- `_wall` — vertical structural surfaces
+- `_floor` — floor surface  
+- `_ceiling` — ceiling surface
+- `_door` — door panels and frames
+- `_window` — window glass and frames
+- `_furniture` — all non-structural objects (couches, tables, shelves, etc.)
+
+If you don't have per-class segmentation, a single `_structural` mask 
+(wall + floor + ceiling combined) still helps significantly.
+
+### Frame Naming Convention
+
+All per-frame data must use **consistent naming** across directories:
+
+```
+frames/frame_00000.jpg     ← RGB image
+depth/frame_00000.npy      ← depth for same frame
+normals/frame_00000.npy    ← normals for same frame  
+segmentations/frame_00000_wall.png  ← segmentation for same frame
+```
+
+The frame index must be zero-padded to sort correctly in temporal order.
+The pipeline samples frames at regular intervals — temporal ordering matters.
+
+
+## Output Specifications
+
+### `floorplan.json` — The Canonical Output
+
+This is the DSL serialization. Everything else is derived from this.
+
+```json
+{
+  "name": "my_apartment",
+  "default_ceiling_height": 2.7,
+  "rooms": [
+    {
+      "name": "living_room",
+      "room_type": "living_room",
+      "vertices": [[0.0, 0.0], [5.0, 0.0], [5.0, 4.0], [0.0, 4.0]],
+      "height": 2.7,
+      "wall_thickness": 0.12,
+      "doors": [
+        {
+          "wall_idx": 1,
+          "t_position": 0.5,
+          "width": 0.9,
+          "height": 2.1,
+          "connects_to": "hallway",
+          "door_type": "standard"
+        }
+      ],
+      "windows": [
+        {
+          "wall_idx": 2,
+          "t_position": 0.5,
+          "width": 1.5,
+          "height": 1.2,
+          "sill_height": 0.9
+        }
+      ]
+    }
+  ]
+}
+```
+
+**Coordinate system:**
+- 2D floor plane: X = east, Z = north (right-handed, Y is up in 3D)
+- Vertices in COUNTER-CLOCKWISE order (when viewed from above)
+- Units: meters
+- Origin: arbitrary (typically min corner of the apartment)
+
+**Wall indexing:**
+- `wall_idx = i` refers to the edge from `vertices[i]` to `vertices[(i+1) % N]`
+- `t_position` is parametric: 0.0 = start vertex, 1.0 = end vertex
+
+### Mesh Outputs
+
+OBJ files follow standard Wavefront format:
+- Y-up coordinate system
+- One mesh per room, plus a combined mesh
+- Walls have door/window cutouts as actual holes in the geometry
+- Suitable for import into Blender, USD, Unity, Unreal, etc.
+
+
+## Configuration
+
+`config.yaml` is a reference file. The CLI flags on `run.py` control everything at runtime. See `python run.py --help` for all options.
+
+Key settings (all controllable via CLI flags):
+
+| Setting | CLI flag | Default |
+|---------|----------|---------|
+| VLM provider | `--vlm` | `openai` |
+| VLM model | `--model` | `gpt-4o` |
+| VLM strategy | `--strategy` | `two_stage` |
+| Frame rate | `--fps` | `2.0` |
+| Segmentation | `--seg` | off |
+| Output dir | `--output` | `output/apartment` |
+
+<details>
+<summary>Full config.yaml reference</summary>
+
+```yaml
+# config.yaml
+
+scene_name: "my_apartment"
+
+# Input paths
+input:
+  sparse_dir: "data/my_apartment/sparse"
+  sparse_format: "binary"           # "binary" or "text"
+  frames_dir: "data/my_apartment/frames"
+  depth_dir: "data/my_apartment/depth"        # optional
+  normals_dir: "data/my_apartment/normals"    # optional
+  segmentations_dir: "data/my_apartment/segmentations"  # optional
+
+# Output
+output_dir: "output/my_apartment"
+
+# Geometric cue extraction
+geometry:
+  grid_resolution: 0.05             # meters per pixel in occupancy grid
+  floor_ceiling_method: "histogram" # "histogram" or "ransac"
+  wall_ransac_threshold: 0.05       # meters — inlier distance for wall fitting
+  wall_ransac_min_inliers: 20
+  wall_ransac_max_segments: 25
+  transition_angle_threshold: 45    # degrees — min direction change for "door crossing"
+  use_normal_filtering: true        # filter structural points by normal direction
+  use_ceiling_projection: true      # generate ceiling-only occupancy layer
+  use_freespace_carving: false      # expensive but good for cluttered rooms
+
+# Wall completion
+wall_completion:
+  enabled: true
+  collinearity_angle_threshold: 10  # degrees
+  collinearity_distance_threshold: 0.2  # meters
+  max_gap_width: 4.0                # meters — gaps wider than this are open plan
+  min_gap_width: 0.15               # meters — gaps smaller are noise
+
+# VLM
+vlm:
+  provider: "anthropic"             # "anthropic" or "openai"
+  model: "claude-sonnet-4-20250514"
+  strategy: "two_stage"             # "single", "two_stage", or "iterative"
+  max_iterations: 3                 # for iterative strategy
+  num_sample_frames: 8              # how many video frames to show the VLM
+  temperature: 0.0                  # deterministic output
+  api_key_env: "ANTHROPIC_API_KEY"  # env variable name
+
+# Geometric refinement
+refinement:
+  manhattan_regularize: true
+  manhattan_angle_threshold: 10     # degrees — snap walls within this of 90°
+  align_to_wall_segments: true
+  max_wall_shift: 0.3               # meters — max shift during alignment
+  enforce_shared_walls: true
+  shared_wall_merge_threshold: 0.3  # meters
+  scale_correction: true
+
+# Mesh export
+mesh:
+  format: "obj"                     # "obj", "ply", "stl", "glb"
+  export_per_room: true
+  export_combined: true
+```
+</details>
+
+
+## Usage
+
+### End-to-End (Recommended)
+
+```bash
+# From video to floor plan in one command:
+export OPENAI_API_KEY="sk-..."
+python run.py --video scene/openai.mp4
+
+# With Claude instead:
+export ANTHROPIC_API_KEY="sk-ant-..."
+python run.py --video scene/openai.mp4 --vlm anthropic
+
+# With door/window segmentation (more accurate, requires SAM3):
+python run.py --video scene/openai.mp4 --seg
+```
+
+### Pipeline-Only (Pre-existing COLMAP Data)
+
+```bash
+# If you already have COLMAP output:
+python pipeline.py data/my_apartment/sparse \
+                   data/my_apartment/frames \
+                   output/my_apartment
+```
+
+### Standalone Tools
+
+```bash
+# Just run 3D reconstruction:
+python demo_colmap.py --images_dir=frames/ --output_dir=recon/
+
+# Just run segmentation:
+python video_seg.py --prompt "Doors" --video scene/openai.mp4
+```
+
+### Manual Correction Workflow
+
+The VLM won't be perfect. The JSON is designed to be human-editable:
+
+```bash
+# 1. Run pipeline → inspect topdown_cues.png
+# 2. Edit floorplan.json (move vertices, fix doors, adjust dimensions)
+# 3. Re-compile mesh from edited JSON:
+python -c "
+from floorplan_dsl import FloorPlan, FloorPlanMeshCompiler
+
+fp = FloorPlan.from_json(open('output/my_apartment/floorplan.json').read())
+compiler = FloorPlanMeshCompiler(fp)
+compiler.compile_all()
+compiler.export('output/my_apartment/floorplan.obj')
+"
+```
+
+### Feedforward Model → COLMAP Conversion
+
+If your model (VGGT, DUSt3R, etc.) outputs poses and depth but not in 
+COLMAP format, here's the minimum conversion:
+
+```python
+# Convert arbitrary poses to COLMAP text format
+def write_colmap_from_poses(
+    output_dir: str,
+    intrinsics: np.ndarray,      # (3, 3) camera matrix K
+    extrinsics: list[np.ndarray], # list of (4, 4) world-to-camera transforms
+    image_names: list[str],       # frame filenames
+    points_3d: np.ndarray,        # (N, 3) point cloud in world coords
+    points_rgb: np.ndarray,       # (N, 3) uint8 colors
+    image_size: tuple[int, int],  # (width, height)
+):
+    from scipy.spatial.transform import Rotation
+    import os
+    os.makedirs(output_dir, exist_ok=True)
+    
+    # cameras.txt
+    fx, fy = intrinsics[0, 0], intrinsics[1, 1]
+    cx, cy = intrinsics[0, 2], intrinsics[1, 2]
+    w, h = image_size
+    with open(f"{output_dir}/cameras.txt", 'w') as f:
+        f.write(f"# Camera list\n")
+        f.write(f"1 PINHOLE {w} {h} {fx} {fy} {cx} {cy}\n")
+    
+    # images.txt
+    with open(f"{output_dir}/images.txt", 'w') as f:
+        f.write("# Image list\n")
+        for i, (ext, name) in enumerate(zip(extrinsics, image_names)):
+            R = ext[:3, :3]
+            t = ext[:3, 3]
+            quat = Rotation.from_matrix(R).as_quat()  # (x, y, z, w)
+            # COLMAP wants (w, x, y, z)
+            qw, qx, qy, qz = quat[3], quat[0], quat[1], quat[2]
+            f.write(f"{i+1} {qw} {qx} {qy} {qz} {t[0]} {t[1]} {t[2]} 1 {name}\n")
+            f.write("\n")  # empty line for 2D points
+    
+    # points3D.txt
+    with open(f"{output_dir}/points3D.txt", 'w') as f:
+        f.write("# Point3D list\n")
+        for i in range(len(points_3d)):
+            p = points_3d[i]
+            c = points_rgb[i]
+            f.write(f"{i+1} {p[0]} {p[1]} {p[2]} {c[0]} {c[1]} {c[2]} 0.5\n")
+```
+
+### Coordinate System Conventions
+
+```
+  Y (up / gravity)
+  │
+  │    Z (north / forward)
+  │   /
+  │  /
+  │ /
+  └──────── X (east / right)
+
+3D world frame: right-handed, Y-up
+2D floor plan:  X-Z plane (Y is extruded height)
+                vertices are (x, z) pairs
+
+COLMAP convention: 
+  - Camera looks along +Z in camera frame
+  - World-to-camera: p_cam = R @ p_world + t
+  - Camera center: C = -R^T @ t
+```
+# room-estimate
